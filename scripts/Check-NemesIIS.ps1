@@ -1,0 +1,225 @@
+<#
+.SYNOPSIS
+  Read-only exposure check for CVE-2026-142748 ("NemesIIS": unauthenticated RCE in ASP.NET on .NET Framework, IIS).
+  One file. Checks this server, or many servers over PowerShell remoting.
+
+.DESCRIPTION
+  Changes nothing on any server.
+  Checks per server:
+    1. .NET Framework 4.x and 2.0/3.5 System.Web.dll file versions vs the fixed builds published 8 Dec 2026.
+    2. Hotfixes installed on/after 8 Dec 2026.
+    3. Whether IIS and the ASP.NET 3.5 / 4.x features are installed.
+    4. Every IIS application, its app pool's .NET CLR version, the pool state and the site bindings.
+       A started site/app on a pool with CLR v4.0 or v2.0 is a classic ASP.NET exposure path.
+    5. A verdict: NOT EXPOSED / EXPOSED-PATCHED / EXPOSED-UNPATCHED / CHECK.
+
+  Fixed builds (System.Web.dll file version), from the public advisories (watchTowr / Censys, Dec 2026):
+    4.8.1 line: 4.8.9366.0 or later (4.8.10011.0 on Windows 11 26H2)
+    4.8 line:   4.8.4813.0 or later
+    4.6.2-4.7.2: 4.7.4152.0 or later
+    3.5 / 2.0:  2.0.50727.8990, .9077 or .9192 or later, depending on the Windows release
+  Confirm against Microsoft's update guide for CVE-2026-142748 before relying on a result.
+
+  This server:   run in an elevated Windows PowerShell, no parameters.
+  Many servers:  run from an admin workstation. Needs WinRM on the targets and a local administrator
+                 account there. Writes NemesIIS_Fleet_<timestamp>.csv and one text report per server.
+                 UNREACHABLE means unknown, not safe.
+
+.EXAMPLE
+  .\Check-NemesIIS.ps1
+
+.EXAMPLE
+  .\Check-NemesIIS.ps1 -ComputerName web01,web02
+
+.EXAMPLE
+  .\Check-NemesIIS.ps1 -ComputerName (Get-ADComputer -Filter 'OperatingSystem -like "*Server*" -and Enabled -eq $true' | Select-Object -ExpandProperty Name)
+
+.EXAMPLE
+  .\Check-NemesIIS.ps1 -ListPath .\servers.txt -Credential (Get-Credential)
+#>
+[CmdletBinding()]
+param(
+    [string[]]$ComputerName,
+    [string]$ListPath,
+    [string]$OutputFolder = (Get-Location).Path,
+    [pscredential]$Credential,
+    [int]$ThrottleLimit = 16
+)
+
+# The whole check lives in this block so the same code runs here or on remote servers.
+$checkBlock = {
+    Set-StrictMode -Off
+    $ErrorActionPreference = 'Continue'
+
+    function Get-FileVer([string]$p) {
+        if (-not (Test-Path $p)) { return $null }
+        $fv = (Get-Item $p).VersionInfo.FileVersion
+        if (-not $fv) { return $null }
+        try { return [version](($fv -split '\s')[0]) } catch { return $null }
+    }
+
+    $os = Get-CimInstance Win32_OperatingSystem
+    Write-Output "Host: $env:COMPUTERNAME  |  $($os.Caption) build $($os.BuildNumber)  |  checked $(Get-Date -Format 'yyyy-MM-dd HH:mm zzz')"
+    Write-Output ''
+
+    # ---------- 1. .NET Framework versions
+    $ndp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction SilentlyContinue
+    $v4 = Get-FileVer "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Web.dll"
+    $v2 = Get-FileVer "$env:WINDIR\Microsoft.NET\Framework64\v2.0.50727\System.Web.dll"
+    Write-Output "1. .NET Framework"
+    Write-Output ("   4.x release key: {0}  version: {1}" -f $(if ($ndp) { $ndp.Release } else { 'n/a' }), $(if ($ndp) { $ndp.Version } else { 'n/a' }))
+    Write-Output ("   System.Web.dll (4.x): {0}" -f $(if ($v4) { $v4 } else { 'not present' }))
+    Write-Output ("   System.Web.dll (2.0/3.5): {0}" -f $(if ($v2) { $v2 } else { 'not present' }))
+
+    $v4Patched = $null
+    if ($v4) {
+        if ($v4.Major -eq 4 -and $v4.Minor -eq 8 -and $v4.Build -ge 9000) { $v4Patched = ($v4 -ge [version]'4.8.9366.0') }
+        elseif ($v4.Major -eq 4 -and $v4.Minor -eq 8) { $v4Patched = ($v4 -ge [version]'4.8.4813.0') }
+        elseif ($v4.Major -eq 4 -and $v4.Minor -eq 7) { $v4Patched = ($v4 -ge [version]'4.7.4152.0') }
+        else { $v4Patched = 'CHECK' }   # e.g. 4.6.x: not in the lookup above, so never report it as patched
+    }
+    $v2Patched = $null
+    if ($v2) {
+        if ($v2 -lt [version]'2.0.50727.8990') { $v2Patched = $false }
+        elseif ($v2 -ge [version]'2.0.50727.9192') { $v2Patched = $true }
+        elseif ($v4 -and $v4.Major -eq 4 -and $v4.Minor -eq 8 -and $v4.Build -ge 9000) { $v2Patched = $false }  # 3.5 + 4.8.1 row: fixed at .9192
+        else { $v2Patched = 'CHECK' }   # .8990/.9077 are the fixed builds on some releases only
+    }
+    Write-Output ("   4.x patched: {0}   2.0/3.5 patched: {1}" -f $(if ($null -eq $v4Patched) { 'n/a' } else { $v4Patched }), $(if ($null -eq $v2Patched) { 'n/a' } else { $v2Patched }))
+    Write-Output ''
+
+    # ---------- 2. Recent hotfixes
+    Write-Output "2. Hotfixes installed on/after 2026-12-08"
+    $hf = Get-HotFix -ErrorAction SilentlyContinue | Where-Object { $_.InstalledOn -and $_.InstalledOn -ge [datetime]'2026-12-08' }
+    if ($hf) { $hf | Sort-Object InstalledOn | ForEach-Object { Write-Output ("   {0}  {1}  {2}" -f $_.HotFixID, $_.Description, $_.InstalledOn.ToString('yyyy-MM-dd')) } }
+    else { Write-Output '   none' }
+    Write-Output ''
+
+    # ---------- 3. IIS and ASP.NET features
+    Write-Output "3. IIS / ASP.NET features"
+    $iisInstalled = $false; $asp45 = $null; $asp35 = $null
+    if (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue) {
+        $iisInstalled = [bool](Get-WindowsFeature Web-Server -ErrorAction SilentlyContinue | Where-Object Installed)
+        $asp45 = [bool](Get-WindowsFeature Web-Asp-Net45 -ErrorAction SilentlyContinue | Where-Object Installed)
+        $asp35 = [bool](Get-WindowsFeature Web-Asp-Net -ErrorAction SilentlyContinue | Where-Object Installed)
+    } else {
+        $iisInstalled = [bool](Get-Service W3SVC -ErrorAction SilentlyContinue)
+        $f = Get-WindowsOptionalFeature -Online -ErrorAction SilentlyContinue
+        if ($f) {
+            $asp45 = [bool]($f | Where-Object { $_.FeatureName -eq 'IIS-ASPNET45' -and $_.State -eq 'Enabled' })
+            $asp35 = [bool]($f | Where-Object { $_.FeatureName -eq 'IIS-ASPNET' -and $_.State -eq 'Enabled' })
+        }
+    }
+    Write-Output "   IIS installed: $iisInstalled   ASP.NET 4.x feature: $asp45   ASP.NET 3.5 feature: $asp35"
+    Write-Output ''
+
+    # ---------- 4. Sites, apps, pools (read via appcmd.exe; works without the WebAdministration module)
+    $exposedPaths = @()
+    $iisReadOk = $true
+    if ($iisInstalled) {
+        $appcmd = Join-Path $env:WINDIR 'System32\inetsrv\appcmd.exe'
+        $poolX = $null; $siteX = $null; $appX = $null; $vdirX = $null
+        try {
+            if (-not (Test-Path $appcmd)) { throw 'appcmd.exe not found' }
+            $poolX = [xml](& $appcmd list apppool /xml | Out-String)
+            $siteX = [xml](& $appcmd list site /xml | Out-String)
+            $appX  = [xml](& $appcmd list app /xml | Out-String)
+            $vdirX = [xml](& $appcmd list vdir /xml | Out-String)
+            if (-not $poolX -or -not $siteX -or -not $appX) { throw 'empty appcmd output' }
+        } catch { $iisReadOk = $false; Write-Output "4. IIS configuration could NOT be read ($($_.Exception.Message)). Run elevated." }
+        if ($iisReadOk) {
+            Write-Output "4. IIS applications (site / app path -> pool [CLR, pipeline, state]; bindings)"
+            $pools = @{}
+            foreach ($p in @($poolX.appcmd.APPPOOL)) { if ($p) { $pools[$p.'APPPOOL.NAME'] = $p } }
+            $vdirs = @{}
+            foreach ($v in @($vdirX.appcmd.VDIR)) { if ($v -and $v.path -eq '/') { $vdirs[$v.'APP.NAME'] = $v.physicalPath } }
+            foreach ($s in @($siteX.appcmd.SITE)) {
+                if (-not $s) { continue }
+                $sname = $s.'SITE.NAME'
+                foreach ($a in @($appX.appcmd.APP | Where-Object { $_ -and $_.'SITE.NAME' -eq $sname })) {
+                    $poolName = $a.'APPPOOL.NAME'
+                    $p = $pools[$poolName]
+                    $clr = if ($p) { [string]$p.RuntimeVersion } else { '?' }
+                    $clrLabel = if ([string]::IsNullOrEmpty($clr)) { 'No Managed Code' } else { $clr }
+                    $pipe = if ($p) { $p.PipelineMode } else { '?' }
+                    $pstate = if ($p) { $p.state } else { '?' }
+                    $core = $false
+                    $phys = $vdirs[$a.'APP.NAME']
+                    if ($phys) {
+                        $wc = Join-Path ([Environment]::ExpandEnvironmentVariables($phys)) 'web.config'
+                        if (Test-Path $wc) { $core = [bool](Select-String -Path $wc -Pattern 'AspNetCoreModule' -SimpleMatch -Quiet) }
+                    }
+                    $flag = ''
+                    if ($s.state -eq 'Started' -and $pstate -eq 'Started' -and ($clr -eq 'v4.0' -or $clr -eq 'v2.0')) {
+                        $flag = if ($core) { '  <-- ASP.NET Core app on a CLR pool: set pool to No Managed Code' } else { '  <-- classic ASP.NET exposure path' }
+                        $exposedPaths += "$($sname)$($a.path) [$clr]"
+                    }
+                    Write-Output ("   {0}{1} -> {2} [{3}, {4}, {5}]{6}{7}" -f $sname, $a.path, $poolName, $clrLabel, $pipe, $pstate, $(if ($core) { ' (ASP.NET Core)' } else { '' }), $flag)
+                }
+                Write-Output "      bindings: $($s.bindings)   (site state: $($s.state))"
+            }
+        }
+    } else { Write-Output "4. IIS not installed" }
+    Write-Output ''
+
+    # ---------- 5. Verdict
+    $unpatched = ([string]$v4Patched -eq 'False') -or ([string]$v2Patched -eq 'False')
+    $check = ([string]$v2Patched -eq 'CHECK') -or ([string]$v4Patched -eq 'CHECK')
+    if ($iisInstalled -and -not $iisReadOk) {
+        $verdict = "CHECK (fail closed): IIS is installed but its sites/pools could not be read. Treat as exposed$(if ($unpatched) { ' and UNPATCHED' }) until confirmed."
+    } elseif (-not $iisInstalled -or $exposedPaths.Count -eq 0) {
+        $verdict = 'NOT EXPOSED via IIS (no started site/app on a CLR v2/v4 pool). Still install the December .NET Framework update.'
+    } elseif ($unpatched) {
+        $verdict = "EXPOSED-UNPATCHED: patch now. Paths: $($exposedPaths -join '; ')"
+    } elseif ($check) {
+        $verdict = "CHECK: 2.0/3.5 build needs confirming against Microsoft's table for this Windows release. Paths: $($exposedPaths -join '; ')"
+    } else {
+        $verdict = "EXPOSED-PATCHED (fixed builds present). Paths: $($exposedPaths -join '; ')"
+    }
+    Write-Output "5. VERDICT: $verdict"
+}
+
+$servers = @()
+if ($ComputerName) { $servers += $ComputerName }
+if ($ListPath) { $servers += Get-Content -LiteralPath $ListPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') } }
+$servers = @($servers | Sort-Object -Unique)
+
+# ---------- This server
+if (-not $servers) {
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { Write-Warning 'Not running as administrator. Open PowerShell with "Run as administrator" and run it again.'; return }
+    & $checkBlock
+    return
+}
+
+# ---------- Many servers (all in parallel, up to -ThrottleLimit at a time)
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$rows = @()
+$common = @{ ComputerName = $servers; ScriptBlock = $checkBlock; ThrottleLimit = $ThrottleLimit; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'remoteErrors' }
+if ($Credential) { $common.Credential = $Credential }
+Write-Host "Checking $($servers.Count) server(s), up to $ThrottleLimit at a time ..."
+$remoteErrors = $null
+$all = @(Invoke-Command @common)
+
+foreach ($s in $servers) {
+    $lines = @($all | Where-Object { $_.PSComputerName -eq $s } | ForEach-Object { [string]$_ })
+    if ($lines.Count -gt 0) {
+        $out = $lines -join [Environment]::NewLine
+        $verdict = ($lines | Where-Object { $_ -match '^5\. VERDICT:' } | Select-Object -Last 1)
+        if (-not $verdict) { $verdict = '5. VERDICT: CHECK (no verdict line returned)' }
+        $verdict = $verdict -replace '^5\. VERDICT:\s*', ''
+        $status = if ($verdict -match '^(NOT EXPOSED|EXPOSED-PATCHED|EXPOSED-UNPATCHED|CHECK)') { $Matches[1] } else { 'CHECK' }
+        Set-Content -LiteralPath (Join-Path $OutputFolder "NemesIIS_${s}_$stamp.txt") -Value $out -Encoding UTF8
+        $rows += [pscustomobject]@{ Server = $s; Status = $status; Verdict = $verdict }
+    } else {
+        $err = @($remoteErrors | Where-Object { "$($_.TargetObject)" -eq $s -or "$($_.Exception.Message)" -like "*$s*" } | Select-Object -First 1)
+        $msg = if ($err) { ($err[0].Exception.Message -replace '\s+', ' ').Trim() } else { 'No output returned (unreachable, access denied or WinRM off). Treat as unknown.' }
+        $rows += [pscustomobject]@{ Server = $s; Status = 'UNREACHABLE'; Verdict = $msg }
+    }
+}
+
+$csv = Join-Path $OutputFolder "NemesIIS_Fleet_$stamp.csv"
+$rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
+$rows | Format-Table Server, Status -AutoSize
+Write-Host "Summary CSV: $csv"
+Write-Host "Anything marked EXPOSED-UNPATCHED, CHECK or UNREACHABLE needs follow-up. NOT EXPOSED still needs the December update."
