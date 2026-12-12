@@ -1,6 +1,8 @@
 <#
 .SYNOPSIS
-  Read-only exposure check for CVE-2026-142748 ("NemesIIS": unauthenticated RCE in ASP.NET on .NET Framework, IIS).
+  Read-only exposure check for two IIS vulnerabilities, reported separately for every server:
+    CVE-2026-142748 ("NemesIIS": unauthenticated RCE in ASP.NET on .NET Framework, IIS)
+    CVE-2026-105519 (IIS path-handling access-restriction bypass, fixed by the 10 Dec 2026 out-of-band Windows update)
   One file. Checks this server, or many servers over PowerShell remoting.
 
 .DESCRIPTION
@@ -11,7 +13,9 @@
     3. Whether IIS and the ASP.NET 3.5 / 4.x features are installed.
     4. Every IIS application, its app pool's .NET CLR version, the pool state and the site bindings.
        A started site/app on a pool with CLR v4.0 or v2.0 is a classic ASP.NET exposure path.
-    5. A verdict: NOT EXPOSED / EXPOSED-PATCHED / EXPOSED-UNPATCHED / CHECK.
+    5. NemesIIS verdict: NOT EXPOSED / EXPOSED-PATCHED / EXPOSED-UNPATCHED / CHECK.
+    6. CVE-2026-105519 verdict, same four values: IIS with a started site, and the OS build (major.UBR)
+       compared with the fixed build for that Windows release.
 
   Fixed builds (System.Web.dll file version), from the public advisories (watchTowr / Censys, Dec 2026):
     4.8.1 line: 4.8.9366.0 or later (4.8.10011.0 on Windows 11 26H2)
@@ -19,6 +23,14 @@
     4.6.2-4.7.2: 4.7.4152.0 or later
     3.5 / 2.0:  2.0.50727.8990, .9077 or .9192 or later, depending on the Windows release
   Confirm against Microsoft's update guide for CVE-2026-142748 before relying on a result.
+
+  CVE-2026-105519 fixed OS builds (Windows update, 10 Dec 2026):
+    Server 2025 10.0.26100.34034 (KB5143580) and Server 2022 10.0.20348.6019 (KB5143584): both confirmed on Microsoft's KB pages.
+    Server 2016 10.0.14393.9784 (KB5143581) and Server 2019 10.0.17763.9625 (KB5143582): from the watchTowr FAQ only;
+    Microsoft's MSRC table was not readable when this was written. Confirm before relying on them.
+    Windows 10 / 11 client builds are included, also from watchTowr. Server 2012 / 2012 R2 are not listed in any source: reported as CHECK.
+  Scope: reported for any server that has IIS with a started site. Sources disagree on whether ASP.NET Forms authentication is a
+  precondition, so this check does not rely on it. The exploit leaves no evidence on disk: review IIS request logs.
 
   This server:   run in an elevated Windows PowerShell, no parameters.
   Many servers:  run from an admin workstation. Needs WinRM on the targets and a local administrator
@@ -115,6 +127,7 @@ $checkBlock = {
 
     # ---------- 4. Sites, apps, pools (read via appcmd.exe; works without the WebAdministration module)
     $exposedPaths = @()
+    $startedSites = @()
     $iisReadOk = $true
     if ($iisInstalled) {
         $appcmd = Join-Path $env:WINDIR 'System32\inetsrv\appcmd.exe'
@@ -136,6 +149,7 @@ $checkBlock = {
             foreach ($s in @($siteX.appcmd.SITE)) {
                 if (-not $s) { continue }
                 $sname = $s.'SITE.NAME'
+                if ($s.state -eq 'Started') { $startedSites += $sname }
                 foreach ($a in @($appX.appcmd.APP | Where-Object { $_ -and $_.'SITE.NAME' -eq $sname })) {
                     $poolName = $a.'APPPOOL.NAME'
                     $p = $pools[$poolName]
@@ -177,6 +191,37 @@ $checkBlock = {
         $verdict = "EXPOSED-PATCHED (fixed builds present). Paths: $($exposedPaths -join '; ')"
     }
     Write-Output "5. VERDICT: $verdict"
+    Write-Output ''
+
+    # ---------- 6. CVE-2026-105519 (IIS out-of-band fix, OS build comparison)
+    $ubr = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue).UBR
+    $osBuild = [int]$os.BuildNumber
+    $isServer = ($os.ProductType -ne 1)
+    $fixedMap = @{}
+    if ($isServer) {
+        $fixedMap = @{ 14393 = 9784; 17763 = 9625; 20348 = 6019; 26100 = 34034 }
+    } else {
+        $fixedMap = @{ 14393 = 9784; 17763 = 9625; 19044 = 7943; 19045 = 7943; 26100 = 10251; 26200 = 10251; 26300 = 10251; 28000 = 3782 }
+    }
+    $fixedUbr = $fixedMap[$osBuild]
+    Write-Output "6. CVE-2026-105519 (IIS out-of-band update, 10 Dec 2026)"
+    Write-Output ("   OS build: 10.0.{0}.{1}   fixed build for this release: {2}" -f $osBuild, $(if ($null -ne $ubr) { $ubr } else { '?' }), $(if ($fixedUbr) { "10.0.$osBuild.$fixedUbr" } else { 'not listed' }))
+    $oobPatched = $null
+    if ($fixedUbr -and $null -ne $ubr) { $oobPatched = ([int]$ubr -ge [int]$fixedUbr) }
+    if (-not $iisInstalled) {
+        $oob = 'NOT EXPOSED (IIS not installed). Still install the 10 Dec 2026 update on its normal schedule.'
+    } elseif (-not $iisReadOk) {
+        $oob = "CHECK (fail closed): IIS is installed but its sites could not be read. Treat as exposed$(if ($oobPatched -eq $false) { ' and UNPATCHED' }) until confirmed."
+    } elseif ($startedSites.Count -eq 0) {
+        $oob = 'NOT EXPOSED (IIS installed, no started site). Patch before any site is started.'
+    } elseif ($null -eq $oobPatched) {
+        $oob = "CHECK: no fixed build is listed for OS build $osBuild (for example Server 2012 / 2012 R2) or the update revision could not be read. Confirm against Microsoft's update guide. Started sites: $($startedSites -join '; ')"
+    } elseif ($oobPatched) {
+        $oob = "EXPOSED-PATCHED (OS build is at or above the fixed build). Started sites: $($startedSites -join '; ')"
+    } else {
+        $oob = "EXPOSED-UNPATCHED: install the 10 Dec 2026 out-of-band Windows update and restart. Started sites: $($startedSites -join '; ')"
+    }
+    Write-Output "6. VERDICT (CVE-2026-105519): $oob"
 }
 
 $servers = @()
@@ -209,17 +254,21 @@ foreach ($s in $servers) {
         if (-not $verdict) { $verdict = '5. VERDICT: CHECK (no verdict line returned)' }
         $verdict = $verdict -replace '^5\. VERDICT:\s*', ''
         $status = if ($verdict -match '^(NOT EXPOSED|EXPOSED-PATCHED|EXPOSED-UNPATCHED|CHECK)') { $Matches[1] } else { 'CHECK' }
+        $oobV = ($lines | Where-Object { $_ -match '^6\. VERDICT \(CVE-2026-105519\):' } | Select-Object -Last 1)
+        if (-not $oobV) { $oobV = '6. VERDICT (CVE-2026-105519): CHECK (no verdict line returned)' }
+        $oobV = $oobV -replace '^6\. VERDICT \(CVE-2026-105519\):\s*', ''
+        $oobStatus = if ($oobV -match '^(NOT EXPOSED|EXPOSED-PATCHED|EXPOSED-UNPATCHED|CHECK)') { $Matches[1] } else { 'CHECK' }
         Set-Content -LiteralPath (Join-Path $OutputFolder "NemesIIS_${s}_$stamp.txt") -Value $out -Encoding UTF8
-        $rows += [pscustomobject]@{ Server = $s; Status = $status; Verdict = $verdict }
+        $rows += [pscustomobject]@{ Server = $s; NemesIIS = $status; IIS_OOB_105519 = $oobStatus; NemesIIS_Detail = $verdict; OOB_Detail = $oobV }
     } else {
         $err = @($remoteErrors | Where-Object { "$($_.TargetObject)" -eq $s -or "$($_.Exception.Message)" -like "*$s*" } | Select-Object -First 1)
         $msg = if ($err) { ($err[0].Exception.Message -replace '\s+', ' ').Trim() } else { 'No output returned (unreachable, access denied or WinRM off). Treat as unknown.' }
-        $rows += [pscustomobject]@{ Server = $s; Status = 'UNREACHABLE'; Verdict = $msg }
+        $rows += [pscustomobject]@{ Server = $s; NemesIIS = 'UNREACHABLE'; IIS_OOB_105519 = 'UNREACHABLE'; NemesIIS_Detail = $msg; OOB_Detail = $msg }
     }
 }
 
 $csv = Join-Path $OutputFolder "NemesIIS_Fleet_$stamp.csv"
 $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
-$rows | Format-Table Server, Status -AutoSize
+$rows | Format-Table Server, NemesIIS, IIS_OOB_105519 -AutoSize
 Write-Host "Summary CSV: $csv"
 Write-Host "Anything marked EXPOSED-UNPATCHED, CHECK or UNREACHABLE needs follow-up. NOT EXPOSED still needs the December update."
