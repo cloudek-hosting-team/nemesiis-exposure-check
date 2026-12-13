@@ -36,6 +36,7 @@ Run from an admin workstation. WinRM must be enabled on the targets and your acc
 
 - The fixed build numbers come from public advisories (watchTowr, Censys, December 2026). Confirm them against Microsoft's update guide for CVE-2026-142748 before you rely on a result.
 - CVE-2026-105519 fixed builds: Server 2022 (KB5143584) and Server 2025 (KB5143580) are confirmed on Microsoft's KB pages. Server 2016 (KB5143581, 14393.9784), Server 2019 (KB5143582, 17763.9625) and the Windows 10 / 11 builds come from the watchTowr write-up only, because Microsoft's advisory table could not be read. Server 2012 / 2012 R2 are not listed in any source and report `CHECK`. Confirm against Microsoft's update guide.
+- Server 2025 Azure Edition with hotpatch: KB5143588 fixes CVE-2026-105519 without a restart at build 10.0.26100.33922, below the KB5143580 number. Builds from 26100.33922 to 26100.34033 are reported as `CHECK`: confirm with `Get-HotFix -Id KB5143588`. This case has not been tested on a real hotpatch server.
 - Sources disagree on whether CVE-2026-105519 needs ASP.NET Forms authentication, so the check flags any server with IIS and a started site. The exploit leaves no evidence on disk: review IIS request logs.
 - The NemesIIS check looks at IIS-hosted ASP.NET only, and reads the 64-bit framework files. `NOT EXPOSED` does not remove the need to install the December .NET Framework update.
 - It does not show whether a server was already compromised.

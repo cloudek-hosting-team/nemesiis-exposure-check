@@ -26,6 +26,8 @@
 
   CVE-2026-105519 fixed OS builds (Windows update, 10 Dec 2026):
     Server 2025 10.0.26100.34034 (KB5143580) and Server 2022 10.0.20348.6019 (KB5143584): both confirmed on Microsoft's KB pages.
+    Server 2025 Azure Edition with hotpatch: Microsoft's hotpatch KB5143588 (10 Dec 2026, no restart) also fixes CVE-2026-105519 and
+    lands at build 10.0.26100.33922, below the number above. Such servers are reported as CHECK, not UNPATCHED.
     Server 2016 10.0.14393.9784 (KB5143581) and Server 2019 10.0.17763.9625 (KB5143582): from the watchTowr FAQ only;
     Microsoft's MSRC table was not readable when this was written. Confirm before relying on them.
     Windows 10 / 11 client builds are included, also from watchTowr. Server 2012 / 2012 R2 are not listed in any source: reported as CHECK.
@@ -208,12 +210,16 @@ $checkBlock = {
     Write-Output ("   OS build: 10.0.{0}.{1}   fixed build for this release: {2}" -f $osBuild, $(if ($null -ne $ubr) { $ubr } else { '?' }), $(if ($fixedUbr) { "10.0.$osBuild.$fixedUbr" } else { 'not listed' }))
     $oobPatched = $null
     if ($fixedUbr -and $null -ne $ubr) { $oobPatched = ([int]$ubr -ge [int]$fixedUbr) }
+    # Server 2025 hotpatch (KB5143588, Azure Edition) fixes the flaw at 26100.33922 without a restart, so a build in this band may be patched.
+    $hotpatchBand = ($isServer -and $osBuild -eq 26100 -and $null -ne $ubr -and [int]$ubr -ge 33922 -and [int]$ubr -lt 34034)
     if (-not $iisInstalled) {
         $oob = 'NOT EXPOSED (IIS not installed). Still install the 10 Dec 2026 update on its normal schedule.'
     } elseif (-not $iisReadOk) {
         $oob = "CHECK (fail closed): IIS is installed but its sites could not be read. Treat as exposed$(if ($oobPatched -eq $false) { ' and UNPATCHED' }) until confirmed."
     } elseif ($startedSites.Count -eq 0) {
         $oob = 'NOT EXPOSED (IIS installed, no started site). Patch before any site is started.'
+    } elseif ($hotpatchBand) {
+        $oob = "CHECK: build 10.0.26100.$ubr is in the Server 2025 hotpatch range. If this server is on hotpatch (Azure Edition), KB5143588 fixes CVE-2026-105519 at 26100.33922 without a restart; confirm KB5143588 is installed (Get-HotFix -Id KB5143588). Otherwise install KB5143580. Started sites: $($startedSites -join '; ')"
     } elseif ($null -eq $oobPatched) {
         $oob = "CHECK: no fixed build is listed for OS build $osBuild (for example Server 2012 / 2012 R2) or the update revision could not be read. Confirm against Microsoft's update guide. Started sites: $($startedSites -join '; ')"
     } elseif ($oobPatched) {
