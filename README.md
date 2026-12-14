@@ -43,6 +43,14 @@ Run from an admin workstation. WinRM must be enabled on the targets and your acc
 - It has been run on real Windows servers in single-server and multi-server mode, but not on every Windows Server release. Read the output before you act on it.
 - Reports contain host names, site names and bindings. Do not commit them (they are in `.gitignore`).
 
+## After patching
+
+This script checks exposure only; it does not detect whether a server was compromised. After patching, use these guides:
+
+- [Check for NemesIIS compromise and clean up](https://www.cloudekhosting.com/blog/nemesiis-compromise-check-and-cleanup.html)
+- [Detect NemesIIS at the firewall, WAF or IPS](https://www.cloudekhosting.com/blog/detect-nemesiis-firewall-waf-ips.html)
+- [Related IIS2Bleed CVE-2026-145705: check and fix](https://www.cloudekhosting.com/blog/iis2bleed-cve-2026-145705-check-and-fix.html)
+
 ## Licence
 
 MIT. Provided as is, without warranty. Maintained by [Cloudek Hosting](https://www.cloudekhosting.com).
