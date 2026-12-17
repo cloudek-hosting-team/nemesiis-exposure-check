@@ -1,3 +1,16 @@
+<#PSScriptInfo
+.VERSION 1.0.0
+.GUID fb90f891-f4dc-460d-8658-f84a42728fa6
+.AUTHOR Cloudek Hosting
+.COMPANYNAME Cloudek Hosting
+.COPYRIGHT (c) 2026 Cloudek Hosting. MIT License.
+.TAGS IIS NemesIIS CVE-2026-142748 Autohunt Compromise IncidentResponse Forensics Security WindowsServer
+.LICENSEURI https://github.com/cloudek-hosting-team/nemesiis-exposure-check/blob/main/LICENSE
+.PROJECTURI https://www.cloudekhosting.com/blog/nemesiis-cve-2026-142748-patch-guide.html
+.RELEASENOTES
+First PowerShell Gallery release. Source: https://github.com/cloudek-hosting-team/nemesiis-exposure-check
+#>
+
 <#
 .SYNOPSIS
   Read-only compromise check for IIS servers after NemesIIS (CVE-2026-142748), the IIS out-of-band flaw

@@ -1,3 +1,16 @@
+<#PSScriptInfo
+.VERSION 1.0.0
+.GUID 82f7c2e5-976d-45b8-a641-17fc16e57d69
+.AUTHOR Cloudek Hosting
+.COMPANYNAME Cloudek Hosting
+.COPYRIGHT (c) 2026 Cloudek Hosting. MIT License.
+.TAGS IIS NemesIIS CVE-2026-142748 CVE-2026-105519 IIS2Bleed CVE-2026-145705 Security Vulnerability ASPNET WindowsServer
+.LICENSEURI https://github.com/cloudek-hosting-team/nemesiis-exposure-check/blob/main/LICENSE
+.PROJECTURI https://www.cloudekhosting.com/blog/nemesiis-cve-2026-142748-patch-guide.html
+.RELEASENOTES
+First PowerShell Gallery release. Source: https://github.com/cloudek-hosting-team/nemesiis-exposure-check
+#>
+
 <#
 .SYNOPSIS
   Read-only exposure check for three IIS vulnerabilities, reported separately for every server:

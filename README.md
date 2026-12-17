@@ -88,3 +88,14 @@ Use these guides:
 ## Licence
 
 MIT. Provided as is, without warranty. Maintained by [Cloudek Hosting](https://www.cloudekhosting.com).
+
+## Install from the PowerShell Gallery
+
+Once published there, install either script with:
+
+```powershell
+Install-Script -Name Check-NemesIIS -Scope CurrentUser
+Install-Script -Name Find-NemesIISCompromise -Scope CurrentUser
+```
+
+Until then, download the files from `scripts/` in this repository.
