@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-  Read-only exposure check for two IIS vulnerabilities, reported separately for every server:
+  Read-only exposure check for three IIS vulnerabilities, reported separately for every server:
     CVE-2026-142748 ("NemesIIS": unauthenticated RCE in ASP.NET on .NET Framework, IIS)
     CVE-2026-105519 (IIS path-handling access-restriction bypass, fixed by the 10 Dec 2026 out-of-band Windows update)
+    CVE-2026-145705 ("IIS2Bleed": HTTP.sys memory disclosure, fixed by the 8 Dec 2026 Windows cumulative update)
   One file. Checks this server, or many servers over PowerShell remoting.
 
 .DESCRIPTION
@@ -16,6 +17,10 @@
     5. NemesIIS verdict: NOT EXPOSED / EXPOSED-PATCHED / EXPOSED-UNPATCHED / CHECK.
     6. CVE-2026-105519 verdict, same four values: IIS with a started site, and the OS build (major.UBR)
        compared with the fixed build for that Windows release.
+    7. CVE-2026-145705 (IIS2Bleed) verdict: NOT LISTED / PATCHED / UNPATCHED / CHECK, from the OS build, plus the HTTP/2 and
+       HTTP/3 settings. Fixed builds from Microsoft's Security Update Guide (16 Dec 2026): Server 2019 17763.9623,
+       Server 2022 20348.6016, Server 2025 26100.34029 (hotpatch 26100.33917). Server 2016 and 2012 are not listed as affected.
+  For signs that a server was already attacked, use Find-NemesIISCompromise.ps1 (same folder on the site).
 
   Fixed builds (System.Web.dll file version), from the public advisories (watchTowr / Censys, Dec 2026):
     4.8.1 line: 4.8.9366.0 or later (4.8.10011.0 on Windows 11 26H2)
@@ -228,6 +233,30 @@ $checkBlock = {
         $oob = "EXPOSED-UNPATCHED: install the 10 Dec 2026 out-of-band Windows update and restart. Started sites: $($startedSites -join '; ')"
     }
     Write-Output "6. VERDICT (CVE-2026-105519): $oob"
+    Write-Output ''
+
+    # ---------- 7. CVE-2026-145705 (IIS2Bleed, HTTP.sys, Windows update 8 Dec 2026)
+    # Fixed builds from Microsoft's Security Update Guide (checked 16 Dec 2026). Server 2016 / 1607 and 2012 are not listed as affected.
+    if ($isServer) { $bleedMap = @{ 17763 = 9623; 20348 = 6016; 26100 = 34029 } }
+    else { $bleedMap = @{ 17763 = 9623; 19044 = 7940; 19045 = 7940; 26100 = 10248; 26200 = 10248; 26300 = 10248; 28000 = 3779 } }
+    $bleedUbr = $bleedMap[$osBuild]
+    $http = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters' -ErrorAction SilentlyContinue
+    $proto = { param($v) if ($null -eq $v) { 'default (on)' } elseif ([int]$v -eq 0) { 'off' } else { 'on' } }
+    Write-Output "7. CVE-2026-145705 (IIS2Bleed, HTTP.sys, Windows update 8 Dec 2026)"
+    Write-Output ("   fixed build for this release: {0}   HTTP/2 over TLS: {1}   HTTP/2 cleartext: {2}   HTTP/3: {3}" -f $(if ($bleedUbr) { "10.0.$osBuild.$bleedUbr" } else { 'not listed' }), $(if ($osBuild -lt 14393) { 'not supported' } else { & $proto $http.EnableHttp2Tls }), $(if ($osBuild -lt 14393) { 'not supported' } else { & $proto $http.EnableHttp2Cleartext }), $(if ($osBuild -lt 20348) { 'not supported' } else { & $proto $http.EnableHttp3 }))
+    $bleedHot = ($isServer -and $osBuild -eq 26100 -and $null -ne $ubr -and [int]$ubr -ge 33917 -and [int]$ubr -lt 34029)
+    if ($osBuild -eq 14393 -or $osBuild -lt 14393) {
+        $bleed = 'NOT LISTED: Microsoft does not list this Windows release as affected. Keep it on the normal monthly updates.'
+    } elseif ($null -eq $bleedUbr -or $null -eq $ubr) {
+        $bleed = "CHECK: no fixed build is listed for OS build $osBuild, or the update revision could not be read. Confirm in Microsoft's update guide for CVE-2026-145705."
+    } elseif ($bleedHot) {
+        $bleed = "CHECK: build 10.0.26100.$ubr is in the Server 2025 hotpatch range (hotpatch fix at 26100.33917). Confirm the December hotpatch is installed; otherwise install the December cumulative update."
+    } elseif ([int]$ubr -ge [int]$bleedUbr) {
+        $bleed = "PATCHED (OS build is at or above the fixed build).$(if ($iisInstalled) { '' } else { ' IIS is not installed, but other services also use HTTP.sys.' })"
+    } else {
+        $bleed = "UNPATCHED: install the December 2026 Windows cumulative update (or the 10 Dec out-of-band update, which includes it) and restart.$(if ($iisInstalled) { ' IIS is installed: higher priority.' } else { ' IIS is not installed, but other services also use HTTP.sys.' })"
+    }
+    Write-Output "7. VERDICT (CVE-2026-145705): $bleed"
 }
 
 $servers = @()
@@ -264,17 +293,22 @@ foreach ($s in $servers) {
         if (-not $oobV) { $oobV = '6. VERDICT (CVE-2026-105519): CHECK (no verdict line returned)' }
         $oobV = $oobV -replace '^6\. VERDICT \(CVE-2026-105519\):\s*', ''
         $oobStatus = if ($oobV -match '^(NOT EXPOSED|EXPOSED-PATCHED|EXPOSED-UNPATCHED|CHECK)') { $Matches[1] } else { 'CHECK' }
+        $bleedV = ($lines | Where-Object { $_ -match '^7\. VERDICT \(CVE-2026-145705\):' } | Select-Object -Last 1)
+        if (-not $bleedV) { $bleedV = '7. VERDICT (CVE-2026-145705): CHECK (no verdict line returned)' }
+        $bleedV = $bleedV -replace '^7\. VERDICT \(CVE-2026-145705\):\s*', ''
+        $bleedStatus = if ($bleedV -match '^(NOT LISTED|PATCHED|UNPATCHED|CHECK)') { $Matches[1] } else { 'CHECK' }
         Set-Content -LiteralPath (Join-Path $OutputFolder "NemesIIS_${s}_$stamp.txt") -Value $out -Encoding UTF8
-        $rows += [pscustomobject]@{ Server = $s; NemesIIS = $status; IIS_OOB_105519 = $oobStatus; NemesIIS_Detail = $verdict; OOB_Detail = $oobV }
+        $rows += [pscustomobject]@{ Server = $s; NemesIIS = $status; IIS_OOB_105519 = $oobStatus; IIS2Bleed_145705 = $bleedStatus; NemesIIS_Detail = $verdict; OOB_Detail = $oobV; IIS2Bleed_Detail = $bleedV }
     } else {
         $err = @($remoteErrors | Where-Object { "$($_.TargetObject)" -eq $s -or "$($_.Exception.Message)" -like "*$s*" } | Select-Object -First 1)
         $msg = if ($err) { ($err[0].Exception.Message -replace '\s+', ' ').Trim() } else { 'No output returned (unreachable, access denied or WinRM off). Treat as unknown.' }
-        $rows += [pscustomobject]@{ Server = $s; NemesIIS = 'UNREACHABLE'; IIS_OOB_105519 = 'UNREACHABLE'; NemesIIS_Detail = $msg; OOB_Detail = $msg }
+        $rows += [pscustomobject]@{ Server = $s; NemesIIS = 'UNREACHABLE'; IIS_OOB_105519 = 'UNREACHABLE'; IIS2Bleed_145705 = 'UNREACHABLE'; NemesIIS_Detail = $msg; OOB_Detail = $msg; IIS2Bleed_Detail = $msg }
     }
 }
 
 $csv = Join-Path $OutputFolder "NemesIIS_Fleet_$stamp.csv"
 $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
-$rows | Format-Table Server, NemesIIS, IIS_OOB_105519 -AutoSize
+$rows | Format-Table Server, NemesIIS, IIS_OOB_105519, IIS2Bleed_145705 -AutoSize
 Write-Host "Summary CSV: $csv"
-Write-Host "Anything marked EXPOSED-UNPATCHED, CHECK or UNREACHABLE needs follow-up. NOT EXPOSED still needs the December update."
+Write-Host "Anything marked EXPOSED-UNPATCHED, UNPATCHED, CHECK or UNREACHABLE needs follow-up. NOT EXPOSED still needs the December update."
+Write-Host "Patched is not the same as clean: check exposed servers for signs of attack with Find-NemesIISCompromise.ps1."
